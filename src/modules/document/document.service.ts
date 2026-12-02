@@ -45,6 +45,7 @@ interface DocumentRetrieveOneExtended extends DocumentRetrieveOneResponse {
   pdfAttachment: DocumentAttachmentSelect | null
 }
 import { MinioService } from '@clients'
+import { MergeXfdfIntoPdfUseCase } from '@contexts/documents/public/documents.public'
 import {
   PdfConverterUtil,
   DocumentGeneratorUtil,
@@ -73,6 +74,7 @@ export class DocumentService {
   readonly #_auditLogService: AuditLogService
   readonly #_historyService: DocumentHistoryService
   readonly #_publicService: DocumentPublicService
+  readonly #_mergeXfdf: MergeXfdfIntoPdfUseCase
 
   constructor(
     prisma: PrismaService,
@@ -81,6 +83,7 @@ export class DocumentService {
     auditLogService: AuditLogService,
     historyService: DocumentHistoryService,
     publicService: DocumentPublicService,
+    mergeXfdf: MergeXfdfIntoPdfUseCase,
   ) {
     this.#_prisma = prisma
     this.#_minio = minio
@@ -88,6 +91,7 @@ export class DocumentService {
     this.#_auditLogService = auditLogService
     this.#_historyService = historyService
     this.#_publicService = publicService
+    this.#_mergeXfdf = mergeXfdf
   }
 
   async documentRetrieveAll(
@@ -1039,27 +1043,7 @@ export class DocumentService {
       // Extract file paths from URLs
       const pdfFileName = this.#_minio.extractFileName(document.pdfUrl)
 
-      // Download original PDF from MinIO
-      const pdfBuffer = await this.#_minio.getFile(pdfFileName)
-      this.logger.log('Original PDF downloaded from MinIO')
-
-      // Convert XFDF content to buffer
-      const xfdfBuffer = Buffer.from(xfdfContent, 'utf-8')
-      this.logger.log('XFDF content converted to buffer')
-
-      // Extract original PDF filename
-      const originalPdfFileName = pdfFileName.split('/').pop() || 'document.pdf'
-
-      // Merge XFDF annotations into PDF
-      const { pdfBuffer: mergedPdfBuffer, fileName: mergedFileName } =
-        await PdfConverterUtil.mergeXfdfToPdf(
-          pdfBuffer,
-          xfdfBuffer,
-          originalPdfFileName,
-        )
-      this.logger.log('XFDF merged into PDF successfully')
-
-      // Versiya aniqlash
+      // Versiya aniqlash (DB-tomon: qaysi versiya raqami)
       const versionCount = await this.#_prisma.attachment.count({
         where: {
           documentId,
@@ -1070,46 +1054,17 @@ export class DocumentService {
       })
       const version = versionCount + 1
 
-      // Tozalangan nom + versiya
-      const cleanMergedName = mergedFileName
-        .replace(/^\d+-/g, '')
-        .replace(/^(merged-)+/g, '')
-        .replace(/\s*\(v\d+\)/g, '')
-      const ext = cleanMergedName.substring(cleanMergedName.lastIndexOf('.'))
-      const nameWithoutExt = cleanMergedName.substring(
-        0,
-        cleanMergedName.lastIndexOf('.'),
-      )
-      const versionedName = `${nameWithoutExt} (v${version})${ext}`
+      // Fayl-tomon operatsiya use-case orqali (StoragePort + PdfRenderPort):
+      // PDF'ni yuklab olish, XFDF'ni merge qilish, versiyalangan nom bilan yuklash.
+      const { mergedPdfUrl, fileSize, displayFileName } =
+        await this.#_mergeXfdf.execute({ pdfFileName, xfdfContent, version })
+      this.logger.log('XFDF merged & uploaded via documents context:', mergedPdfUrl)
 
-      let sanitizedMergedFileName = this.#_minio.sanitizeFileName(versionedName)
-      if (sanitizedMergedFileName.length > 100) {
-        const extPart = sanitizedMergedFileName.substring(
-          sanitizedMergedFileName.lastIndexOf('.'),
-        )
-        sanitizedMergedFileName =
-          sanitizedMergedFileName.substring(0, 100 - extPart.length) + extPart
-      }
-      const uploadedPdfFileName = `attachments/${Date.now()}-${sanitizedMergedFileName}`
-      await this.#_minio.putFile(
-        uploadedPdfFileName,
-        mergedPdfBuffer,
-        'application/pdf',
-      )
-
-      const mergedPdfUrl = this.#_minio.buildFileUrl(uploadedPdfFileName)
-      this.logger.log('Merged PDF uploaded to MinIO:', mergedPdfUrl)
-
-      let displayFileName = versionedName
-      if (displayFileName.length > 255) {
-        const ext = displayFileName.substring(displayFileName.lastIndexOf('.'))
-        displayFileName = displayFileName.substring(0, 255 - ext.length) + ext
-      }
       await this.#_prisma.attachment.create({
         data: {
           fileName: displayFileName,
           fileUrl: mergedPdfUrl,
-          fileSize: mergedPdfBuffer.length,
+          fileSize,
           mimeType: 'application/pdf',
           documentId: documentId,
           uploadedById: userId || document.createdById,

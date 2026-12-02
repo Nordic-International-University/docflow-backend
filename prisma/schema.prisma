@@ -228,6 +228,8 @@ model Document {
   documentNumber      String?                     @map("document_number")    @db.VarChar(100)    @unique
   status              DocumentStatus              @map("status")             @default(DRAFT)
   documentTypeId      String                      @map("document_type_id")   @db.Uuid
+  classId             String?                     @map("class_id")           @db.Uuid
+  metadata            Json                        @map("metadata")           @db.JsonB           @default("{}")
   journalId           String                      @map("journal_id")         @db.Uuid
   createdById         String                      @map("created_by_id")      @db.Uuid
   updatedById         String?                     @map("updated_by_id")      @db.Uuid
@@ -236,6 +238,8 @@ model Document {
   xfdfUrl             String?                     @map("xfdf_url")           @db.Text
 
   documentType        DocumentType      @relation(fields: [documentTypeId], references: [id])
+  class               DocumentClass?    @relation(fields: [classId], references: [id])
+  documentAspects     DocumentAspect[]
   journal             Journal           @relation(fields: [journalId], references: [id])
   createdBy           User              @relation("DocumentCreator", fields: [createdById], references: [id])
   updatedBy           User?             @relation("DocumentModifier", fields: [updatedById], references: [id])
@@ -320,6 +324,215 @@ model DocumentType {
 
   @@id([ id ])
   @@map("document_type")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// CONFIGURABILITY CORE (Phase 1) — the M-Files/SharePoint/Alfresco metadata model.
+// DECLARATION (schema) is separated from VALUE (Document.metadata JSONB).
+// Added ADDITIVELY: DocumentType still works; DocumentClass coexists until the
+// data migration repoints Document.documentTypeId → classId.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Top-level entity kind. "document" is the built-in special type; custom types
+/// (customer, contract, project…) become first-class linkable objects. parentId
+/// gives type inheritance.
+model ObjectType {
+  id          String          @map("id")           @db.Uuid         @default(dbgenerated("GEN_RANDOM_UUID()"))
+  key         String          @map("key")          @db.VarChar(100) @unique
+  name        String          @map("name")         @db.VarChar(255)
+  parentId    String?         @map("parent_id")    @db.Uuid
+  isSystem    Boolean         @map("is_system")    @db.Boolean      @default(false)
+
+  parent      ObjectType?     @relation("ObjectTypeTree", fields: [parentId], references: [id])
+  children    ObjectType[]    @relation("ObjectTypeTree")
+  classes     DocumentClass[]
+
+  createdAt   DateTime        @map("created_at")   @db.Timestamp     @default(now())
+  updatedAt   DateTime        @map("updated_at")   @db.Timestamp     @updatedAt
+  deletedAt   DateTime?       @map("deleted_at")   @db.Timestamp
+
+  @@id([ id ])
+  @@map("object_type")
+}
+
+/// The pivotal join: binds which fields appear (+ mandatory), which aspects
+/// auto-attach, and (later) which workflow/numbering/retention apply. Replaces
+/// the bare DocumentType as the "class". parentId = class inheritance.
+model DocumentClass {
+  id            String          @map("id")             @db.Uuid          @default(dbgenerated("GEN_RANDOM_UUID()"))
+  objectTypeId  String          @map("object_type_id") @db.Uuid
+  parentId      String?         @map("parent_id")      @db.Uuid
+  key           String          @map("key")            @db.VarChar(100)  @unique
+  name          String          @map("name")           @db.VarChar(255)
+  startGuard    Json?           @map("start_guard")    @db.JsonB
+  formLayout    Json?           @map("form_layout")    @db.JsonB
+
+  objectType    ObjectType      @relation(fields: [objectTypeId], references: [id])
+  parent        DocumentClass?  @relation("DocumentClassTree", fields: [parentId], references: [id])
+  children      DocumentClass[] @relation("DocumentClassTree")
+  fields        ClassField[]
+  aspects       ClassAspect[]
+  documents     Document[]
+
+  createdAt     DateTime        @map("created_at")     @db.Timestamp     @default(now())
+  updatedAt     DateTime        @map("updated_at")     @db.Timestamp     @updatedAt
+  deletedAt     DateTime?       @map("deleted_at")     @db.Timestamp
+
+  @@id([ id ])
+  @@map("document_class")
+}
+
+/// Reusable field declaration (PropertyDefinition). Declared once, referenced by
+/// many classes/aspects. key = the JSONB key on Document.metadata.
+model MetadataField {
+  id            String         @map("id")             @db.Uuid          @default(dbgenerated("GEN_RANDOM_UUID()"))
+  key           String         @map("key")            @db.VarChar(100)  @unique
+  label         Json           @map("label")          @db.JsonB
+  dataType      String         @map("data_type")      @db.VarChar(30)
+  valueListId   String?        @map("value_list_id")  @db.Uuid
+  linkedTypeId  String?        @map("linked_type_id") @db.Uuid
+  constraintId  String?        @map("constraint_id")  @db.Uuid
+  isSearchable  Boolean        @map("is_searchable")  @db.Boolean       @default(false)
+  isFacet       Boolean        @map("is_facet")       @db.Boolean       @default(false)
+
+  valueList     ValueList?     @relation(fields: [valueListId], references: [id])
+  constraint    Constraint?    @relation(fields: [constraintId], references: [id])
+  classFields   ClassField[]
+  aspectFields  AspectField[]
+
+  createdAt     DateTime       @map("created_at")     @db.Timestamp     @default(now())
+  updatedAt     DateTime       @map("updated_at")     @db.Timestamp     @updatedAt
+  deletedAt     DateTime?      @map("deleted_at")     @db.Timestamp
+
+  @@id([ id ])
+  @@map("metadata_field")
+}
+
+/// Reusable named validation constraint (Alfresco-style): LIST | REGEX | MINMAX | LENGTH.
+model Constraint {
+  id          String          @map("id")     @db.Uuid          @default(dbgenerated("GEN_RANDOM_UUID()"))
+  kind        String          @map("kind")   @db.VarChar(20)
+  params      Json            @map("params") @db.JsonB
+
+  fields      MetadataField[]
+
+  createdAt   DateTime        @map("created_at") @db.Timestamp  @default(now())
+  updatedAt   DateTime        @map("updated_at") @db.Timestamp  @updatedAt
+  deletedAt   DateTime?       @map("deleted_at") @db.Timestamp
+
+  @@id([ id ])
+  @@map("constraint")
+}
+
+/// Controlled vocabulary; ownerListId enables hierarchical cascade (dependent dropdowns).
+model ValueList {
+  id          String          @map("id")            @db.Uuid          @default(dbgenerated("GEN_RANDOM_UUID()"))
+  key         String          @map("key")           @db.VarChar(100)  @unique
+  ownerListId String?         @map("owner_list_id") @db.Uuid
+
+  owner       ValueList?      @relation("ValueListCascade", fields: [ownerListId], references: [id])
+  dependents  ValueList[]     @relation("ValueListCascade")
+  items       ValueListItem[]
+  fields      MetadataField[]
+
+  createdAt   DateTime        @map("created_at")    @db.Timestamp     @default(now())
+  updatedAt   DateTime        @map("updated_at")    @db.Timestamp     @updatedAt
+  deletedAt   DateTime?       @map("deleted_at")    @db.Timestamp
+
+  @@id([ id ])
+  @@map("value_list")
+}
+
+model ValueListItem {
+  id            String          @map("id")             @db.Uuid          @default(dbgenerated("GEN_RANDOM_UUID()"))
+  valueListId   String          @map("value_list_id")  @db.Uuid
+  parentItemId  String?         @map("parent_item_id") @db.Uuid
+  label         Json            @map("label")          @db.JsonB
+  value         String          @map("value")          @db.VarChar(255)
+
+  valueList     ValueList       @relation(fields: [valueListId], references: [id])
+  parentItem    ValueListItem?  @relation("ValueListItemTree", fields: [parentItemId], references: [id])
+  childItems    ValueListItem[] @relation("ValueListItemTree")
+
+  createdAt     DateTime        @map("created_at")     @db.Timestamp     @default(now())
+  updatedAt     DateTime        @map("updated_at")     @db.Timestamp     @updatedAt
+  deletedAt     DateTime?       @map("deleted_at")     @db.Timestamp
+
+  @@id([ id ])
+  @@map("value_list_item")
+}
+
+/// Composable capability bundle attachable to any document at runtime
+/// (versionable, confidential, retention…). One document = one class + many aspects.
+model Aspect {
+  id          String          @map("id")   @db.Uuid          @default(dbgenerated("GEN_RANDOM_UUID()"))
+  key         String          @map("key")  @db.VarChar(100)  @unique
+  name        String          @map("name") @db.VarChar(255)
+
+  fields      AspectField[]
+  classes     ClassAspect[]
+  documents   DocumentAspect[]
+
+  createdAt   DateTime        @map("created_at") @db.Timestamp @default(now())
+  updatedAt   DateTime        @map("updated_at") @db.Timestamp @updatedAt
+  deletedAt   DateTime?       @map("deleted_at") @db.Timestamp
+
+  @@id([ id ])
+  @@map("aspect")
+}
+
+/// class ⇄ field binding with per-class overrides (required/hidden/order/default).
+model ClassField {
+  classId       String        @map("class_id")      @db.Uuid
+  fieldId       String        @map("field_id")      @db.Uuid
+  isRequired    Boolean       @map("is_required")   @db.Boolean @default(false)
+  isHidden      Boolean       @map("is_hidden")     @db.Boolean @default(false)
+  order         Int           @map("order")         @db.Integer @default(0)
+  defaultValue  Json?         @map("default_value") @db.JsonB
+
+  class         DocumentClass @relation(fields: [classId], references: [id], onDelete: Cascade)
+  field         MetadataField @relation(fields: [fieldId], references: [id], onDelete: Cascade)
+
+  @@id([ classId, fieldId ])
+  @@map("class_field")
+}
+
+/// aspect ⇄ field binding.
+model AspectField {
+  aspectId    String          @map("aspect_id")   @db.Uuid
+  fieldId     String          @map("field_id")    @db.Uuid
+  isRequired  Boolean         @map("is_required") @db.Boolean @default(false)
+  order       Int             @map("order")       @db.Integer @default(0)
+
+  aspect      Aspect          @relation(fields: [aspectId], references: [id], onDelete: Cascade)
+  field       MetadataField   @relation(fields: [fieldId], references: [id], onDelete: Cascade)
+
+  @@id([ aspectId, fieldId ])
+  @@map("aspect_field")
+}
+
+/// class → aspect auto-attach (mandatory aspects for a class).
+model ClassAspect {
+  classId     String          @map("class_id")  @db.Uuid
+  aspectId    String          @map("aspect_id") @db.Uuid
+
+  class       DocumentClass   @relation(fields: [classId], references: [id], onDelete: Cascade)
+  aspect      Aspect          @relation(fields: [aspectId], references: [id], onDelete: Cascade)
+
+  @@id([ classId, aspectId ])
+  @@map("class_aspect")
+}
+
+/// document → aspect runtime attachment.
+model DocumentAspect {
+  documentId  String          @map("document_id") @db.Uuid
+  aspectId    String          @map("aspect_id")   @db.Uuid
+
+  document    Document        @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  aspect      Aspect          @relation(fields: [aspectId], references: [id], onDelete: Cascade)
+
+  @@id([ documentId, aspectId ])
+  @@map("document_aspect")
 }
 
 

@@ -1,0 +1,95 @@
+# Docflow (e-hujjat sandbox) production stack — sandbox-back / sandbox-front
+# .nordicuniversity.org. Lives at /opt/docflow on fastcrm-prod. TLS is terminated
+# by the fastcrm Caddy container (attached to this network via compose override).
+# MinIO is external (cdn.nordicuniversity.org).
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: docflow-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: docflow
+      POSTGRES_USER: docflow
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD in /opt/docflow/.env}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U docflow']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: docflow-redis
+    restart: unless-stopped
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  gotenberg:
+    image: gotenberg/gotenberg:8
+    container_name: docflow-gotenberg
+    restart: unless-stopped
+    expose:
+      - '3000'
+
+  # Service is named `docflow-api` (NOT `api`) on purpose: it also joins the
+  # shared `fastcrm_default` network so the fastcrm Caddy can proxy to it, and a
+  # generic `api` alias there would collide with fastcrm's/pixora's own `api`
+  # (→ fastcrm 502). Unique names keep the three stacks isolated on one host.
+  docflow-api:
+    image: docflow-api:local
+    build:
+      context: ./backend
+    container_name: docflow-api
+    restart: unless-stopped
+    env_file: .env.api
+    # UNIQUE container hostnames (not bare postgres/redis/gotenberg): this api
+    # joins the shared fastcrm_default network, where the aliases postgres/redis
+    # also exist (fastcrm's own) and would resolve ambiguously → wrong DB → 500.
+    environment:
+      DATABASE_URL: postgresql://docflow:${DB_PASSWORD}@docflow-postgres:5432/docflow?schema=public
+      REDIS_HOST: docflow-redis
+      REDIS_PORT: '6379'
+      GOTENBERG_URL: http://docflow-gotenberg:3000
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    expose:
+      - '5072'
+    networks:
+      - default
+      - edge
+
+  docflow-web:
+    image: docflow-web:local
+    build:
+      context: ./frontend
+    container_name: docflow-web
+    restart: unless-stopped
+    env_file: .env.web
+    depends_on:
+      - docflow-api
+    expose:
+      - '3000'
+    networks:
+      - default
+      - edge
+
+volumes:
+  postgres_data:
+  redis_data:
+
+# `edge` = the fastcrm Caddy's network, joined durably so the guest attachment
+# survives container recreation (no more manual `docker network connect`).
+networks:
+  edge:
+    external: true
+    name: fastcrm_default

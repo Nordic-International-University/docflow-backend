@@ -1,5 +1,6 @@
 import { Logger, Module } from '@nestjs/common'
 import { PrismaModule } from '@prisma'
+import { SharedKernelModule } from './contexts/shared/shared-kernel.module'
 import { CaslModule } from './casl'
 import { ConfigModule, ConfigService } from '@nestjs/config'
 import {
@@ -106,6 +107,7 @@ Logger.log('Sandbox mode is active.', 'Bootstrap')
     }),
     PrismaModule,
     RedisModule,
+    SharedKernelModule,
     CaslModule,
     AuthModule,
     UserModule,

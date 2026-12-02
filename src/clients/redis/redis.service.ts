@@ -7,9 +7,11 @@ export class RedisService implements OnModuleDestroy {
   private readonly client: Redis
 
   constructor() {
-    // Hardcoded Redis connection URL
     // Format: redis://[:password@]host[:port][/db-number]
-    const REDIS_URL = 'redis://localhost:6379/5'
+    const host = process.env.REDIS_HOST || 'localhost'
+    const port = process.env.REDIS_PORT || '6379'
+    const db = process.env.REDIS_DB || '5'
+    const REDIS_URL = process.env.REDIS_URL || `redis://${host}:${port}/${db}`
 
     this.client = new Redis(REDIS_URL, {
       retryStrategy: (times: number) => {

@@ -1,0 +1,12 @@
+# Docflow e-hujjat sandbox — proxied to the docflow compose stack
+# (network docflow_default, attached to this Caddy container via compose override).
+sandbox-front.nordicuniversity.org {
+	reverse_proxy docflow-web:3000
+	encode gzip zstd
+}
+
+# NestJS API + Swagger (/docs) + socket.io websockets (proxied transparently).
+sandbox-back.nordicuniversity.org {
+	reverse_proxy docflow-api:5072
+	encode gzip zstd
+}
